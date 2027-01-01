@@ -1,0 +1,101 @@
+# The whole system on one machine: docker compose up --build -d
+# Load the demo data once:          docker compose exec api python -m app.seed
+# The secrets below are for local use. With ENVIRONMENT=production the app refuses to start on them.
+
+x-env: &env
+  ENVIRONMENT: ${ENVIRONMENT:-development}
+  DATABASE_URL: postgresql+psycopg://trace:${DB_PASSWORD:-trace}@db:5432/trace
+  REDIS_URL: redis://redis:6379/0
+  TASK_MODE: celery
+  SECRET_KEY: ${SECRET_KEY:-dev-only-secret-change-me-0123456789abcdef}
+  ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-["http://localhost:3000"]}
+  DEVICE_MASTER_SECRET: ${DEVICE_MASTER_SECRET:-dev-only-device-secret-change-me}
+  MQTT_HOST: mosquitto
+
+x-backend: &backend
+  image: tracetemp-backend
+  environment: *env
+  restart: unless-stopped
+  depends_on:
+    migrate: { condition: service_completed_successfully }
+
+services:
+  web:
+    build: ./frontend
+    ports: ["127.0.0.1:3000:3000"]
+    restart: unless-stopped
+    depends_on:
+      api: { condition: service_healthy }
+
+  api:
+    <<: *backend
+    ports: ["127.0.0.1:8000:8000"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/readyz', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  migrate:
+    build: ./backend
+    image: tracetemp-backend
+    environment: *env
+    command: alembic upgrade head
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  worker:
+    <<: *backend
+    command: celery -A app.core.tasks worker --loglevel info --concurrency 2
+
+  scheduler:
+    <<: *backend
+    command: celery -A app.core.tasks beat --loglevel info --schedule /tmp/celerybeat
+
+  processor:
+    <<: *backend
+    command: python -m app.stream
+
+  mqtt-bridge:
+    <<: *backend
+    command: python -m app.mqtt_bridge
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      mosquitto: { condition: service_started }
+
+  mosquitto:
+    image: eclipse-mosquitto:2
+    volumes: ["./deploy/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro"]
+    ports: ["127.0.0.1:1883:1883"]
+    restart: unless-stopped
+
+  db:
+    image: timescale/timescaledb:latest-pg17
+    environment:
+      POSTGRES_USER: trace
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-trace}
+      POSTGRES_DB: trace
+    volumes: ["db:/var/lib/postgresql/data"]
+    restart: unless-stopped
+    healthcheck:
+      # over TCP, because the first start runs a temporary server that only listens on a socket
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U trace"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:8-alpine
+    command: redis-server --appendonly yes
+    volumes: ["redis:/data"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  db:
+  redis:
