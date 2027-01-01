@@ -80,6 +80,11 @@ jobs:
             -H 'Content-Type: application/json' -H 'Origin: http://localhost:3000' \
             -d '{"email":"operator@example.com","password":"demo-password"}' \
             http://localhost:3000/api/v1/auth/login
+      - name: Check that the background processes run
+        run: |
+          docker compose exec -T worker celery -A app.core.tasks inspect ping --timeout 10
+          restarting=$(docker compose ps --status restarting --format '{{.Service}}')
+          if [ -n "$restarting" ]; then echo "Keeps restarting: $restarting"; exit 1; fi
       - name: Logs
         if: failure()
         run: docker compose logs --tail 100
