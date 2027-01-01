@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      db:
+        image: timescale/timescaledb:latest-pg17
+        env:
+          POSTGRES_USER: trace
+          POSTGRES_PASSWORD: trace
+          POSTGRES_DB: trace
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U trace" --health-interval 3s --health-timeout 3s --health-retries 30
+      redis:
+        image: redis:8-alpine
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 3s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          cache-dependency-glob: backend/uv.lock
+      - run: uv sync --frozen
+      - run: uv run --frozen ruff format --check .
+      - run: uv run --frozen ruff check .
+      - name: Tests on SQLite, without Redis
+        run: uv run --frozen pytest
+      - name: Tests on PostgreSQL and Redis
+        run: uv run --frozen pytest --cov=app --cov-report=term
+        env:
+          TEST_DATABASE_URL: postgresql+psycopg://trace:trace@localhost:5432/trace
+          REDIS_URL: redis://localhost:6379/0
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - name: Build (also checks the types)
+        run: npm run build
+
+  containers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Start everything
+        run: docker compose up --build -d
+      - name: Load the demo data and sign in through the web server
+        run: |
+          docker compose exec -T api python -m app.seed
+          curl --fail --silent --show-error --retry 20 --retry-delay 2 --retry-all-errors \
+            -H 'Content-Type: application/json' -H 'Origin: http://localhost:3000' \
+            -d '{"email":"operator@example.com","password":"demo-password"}' \
+            http://localhost:3000/api/v1/auth/login
+      - name: Logs
+        if: failure()
+        run: docker compose logs --tail 100
